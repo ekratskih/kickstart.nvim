@@ -36,12 +36,42 @@ vim.o.scrolloff = 0
 vim.o.confirm = true
 vim.o.hlsearch = false
 -- Follow the desktop light/dark preference (single source of truth, shared across the system)
-local function theme_is_dark()
+-- Returns "dark", "light", or nil when there is no preference to be read at all.
+-- Headless and SSH-only boxes fall in that last case: `gsettings' is installed on
+-- plenty of them, but with no session behind it `color-scheme' reports its unset
+-- value `default' -- the absence of a preference, not a vote for light. So probe for
+-- a session first, the same way the Doom config probes for an auto-dark detection
+-- method before trusting it.
+local function desktop_preference()
+	local function has_env(name)
+		local v = vim.env[name]
+		return v ~= nil and v ~= ""
+	end
+	if not (has_env("XDG_CURRENT_DESKTOP") or has_env("WAYLAND_DISPLAY") or has_env("DISPLAY")) then
+		return nil
+	end
 	local ok, out = pcall(vim.fn.system, { "gsettings", "get", "org.gnome.desktop.interface", "color-scheme" })
-	return ok and type(out) == "string" and out:find("dark") ~= nil
+	-- NOTE: `vim.fn.system' does not raise when the binary is missing -- it hands back
+	-- the shell's error text and sets v:shell_error -- so the exit code needs checking
+	-- too, or "gsettings: command not found" counts as a successful read.
+	if not ok or vim.v.shell_error ~= 0 or type(out) ~= "string" then
+		return nil
+	end
+	if out:find("dark") then
+		return "dark"
+	end
+	-- `prefer-light', and `default' -- which is what GNOME's Appearance panel actually
+	-- sets for Light, so it has to stay on this side of the split.
+	if out:find("light") or out:find("default") then
+		return "light"
+	end
+	return nil
+end
+local function theme_is_dark()
+	-- Unreadable preference falls back to dark, matching the Doom config.
+	return desktop_preference() ~= "light"
 end
 local IS_DARK = theme_is_dark()
-vim.o.background = IS_DARK and "dark" or "light"
 vim.o.laststatus = 0
 vim.o.cmdheight = 0
 -- vim.cmd.colorscheme("quiet")
@@ -115,33 +145,11 @@ require("lazy").setup({
 			{ "<C-\\>", "<cmd>TmuxNavigatePrevious<cr>", desc = "Go to the previous split/pane" },
 		},
 	},
-  { "dchinmay2/alabaster.nvim", lazy = false, priority = 1000 },
-  { "metalelf0/black-metal-theme-neovim", lazy = false, priority = 1000 },
-	-- {
-	-- 	"metalelf0/black-metal-theme-neovim",
-	-- 	lazy = false,
-	-- 	priority = 1000,
-	-- 	config = function()
-	-- 		require("black-metal").setup({
-	-- 			-- optional configuration here
-	-- 			variant = "dark",
-	-- 			theme = "marduk",
-	-- 			favor_treesitter_hl = true,
-	-- 			code_style = {
-	-- 				comments = "none",
-	-- 				conditionals = "none",
-	-- 				functions = "none",
-	-- 				keywords = "none",
-	-- 				headings = "bold", -- Markdown headings
-	-- 				operators = "none",
-	-- 				keyword_return = "none",
-	-- 				strings = "none",
-	-- 				variables = "none",
-	-- 			},
-	-- 		})
-	-- 		require("black-metal").load()
-	-- 	end,
-	-- },
+	-- Light: Monochromator Emerald. A cterm-only theme (termguicolors = false,
+	-- bg/fg = NONE), so it renders through the terminal's 16 ANSI slots and
+	-- matches alacritty/ghostty exactly. Dark: Black Metal, which is truecolor.
+	{ "ekratskih/monochromator-remix", lazy = false, priority = 1000 },
+	{ "metalelf0/black-metal-theme-neovim", lazy = false, priority = 1000 },
 	{
 		"nvim-tree/nvim-tree.lua",
 		dependencies = { "nvim-tree/nvim-web-devicons" },
@@ -164,6 +172,7 @@ require("lazy").setup({
 	{ -- Adds git related signs to the gutter, as well as utilities for managing changes
 		"lewis6991/gitsigns.nvim",
 		opts = {
+			signcolumn = false, -- signs hidden by default; toggle with <leader>tg
 			signs = {
 				add = { text = "+" },
 				change = { text = "~" },
@@ -174,8 +183,12 @@ require("lazy").setup({
 			on_attach = function(bufnr)
 				local gs = require("gitsigns")
 				vim.keymap.set("n", "<leader>hr", gs.reset_hunk)
-				vim.keymap.set("n", "]h", gs.next_hunk)
-				vim.keymap.set("n", "[h", gs.prev_hunk)
+				vim.keymap.set("n", "]h", function()
+					gs.nav_hunk("next")
+				end)
+				vim.keymap.set("n", "[h", function()
+					gs.nav_hunk("prev")
+				end)
 			end,
 		},
 	},
@@ -236,7 +249,6 @@ require("lazy").setup({
 			vim.keymap.set("n", "<leader>/", use_minimal(builtin.current_buffer_fuzzy_find))
 			vim.keymap.set("n", "<leader><leader>", use_minimal(builtin.buffers, { show_all_buffers = true }))
 			vim.keymap.set("n", "<leader>sp", function()
-				local word = vim.fn.expand("<cword>")
 				use_minimal(builtin.live_grep, { default_text = vim.fn.expand("<cword>") })()
 			end)
 		end,
@@ -334,19 +346,6 @@ require("lazy").setup({
 
 					-- Go to type definition
 					map("grt", require("telescope.builtin").lsp_type_definitions)
-
-					-- This function resolves a difference between neovim nightly (version 0.11) and stable (version 0.10)
-					---@param client vim.lsp.Client
-					---@param method vim.lsp.protocol.Method
-					---@param bufnr? integer some lsp support methods only in specific files
-					---@return boolean
-					local function client_supports_method(client, method, bufnr)
-						if vim.fn.has("nvim-0.11") == 1 then
-							return client:supports_method(method, bufnr)
-						else
-							return client.supports_method(method, { bufnr = bufnr })
-						end
-					end
 				end,
 			})
 
@@ -367,6 +366,9 @@ require("lazy").setup({
 				} or {},
 				virtual_text = false,
 			})
+
+			-- Diagnostics are off by default; toggle with <leader>td
+			vim.diagnostic.enable(false)
 
 			local capabilities = require("blink.cmp").get_lsp_capabilities()
 
@@ -409,7 +411,7 @@ require("lazy").setup({
 			}
 
 			local ensure_installed = vim.tbl_keys(servers or {})
-			vim.list_extend(ensure_installed, { "stylua", "emmet-language-server" })
+			vim.list_extend(ensure_installed, { "stylua" })
 			require("mason-tool-installer").setup({ ensure_installed = ensure_installed })
 
 			-- Neovim 0.11+ / mason-lspconfig v2 dropped the `handlers` mechanism.
@@ -495,14 +497,17 @@ require("lazy").setup({
 			},
 
 			completion = {
-				-- Controls the visibility of the completion menu
-				menu = { auto_show = true },
+				-- Only show the completion menu when triggered by hand (<C-e>), without a scrollbar
+				menu = { auto_show = false, scrollbar = false },
 
 				-- Documentation settings
 				documentation = { auto_show = false },
 
-				-- Update trigger settings (optional, but consistent with manual mode)
-				trigger = { show_on_keyword = true },
+				-- Don't pop up while typing keywords or trigger characters (e.g. ".")
+				trigger = {
+					show_on_keyword = false,
+					show_on_trigger_character = false,
+				},
 
 				list = {
 					selection = {
@@ -548,12 +553,14 @@ require("lazy").setup({
 	},
 	{ -- Highlight, edit, and navigate code
 		"nvim-treesitter/nvim-treesitter",
+		branch = "main", -- this config uses the main-branch API (install/get_available)
 		dependencies = {
-			"nvim-treesitter/nvim-treesitter-textobjects",
+			{ "nvim-treesitter/nvim-treesitter-textobjects", branch = "main" },
 		},
 		build = ":TSUpdate",
 		config = function()
-			require("nvim-treesitter").setup()
+			local ts = require("nvim-treesitter")
+			ts.setup()
 
 			-- Use cpp parser for arduino (.ino) files
 			vim.treesitter.language.register("cpp", "arduino")
@@ -565,18 +572,31 @@ require("lazy").setup({
 				"bash",
 				"c",
 				"cpp",
+				"css",
+				"diff",
 				"fish",
+				"go",
 				"html",
 				"java",
 				"javascript",
+				"json",
 				"lua",
+				"luadoc",
 				"markdown",
 				"markdown_inline",
 				"python",
+				"query",
 				"sql",
-				"vimscript",
+				"tsx",
+				"typescript",
+				"vim",
 				"vimdoc",
+				"yaml",
+				"zig",
 			}
+
+			-- Install missing parsers in the background (already-installed ones are skipped)
+			ts.install(languages)
 
 			local filetypes = {}
 			for _, lang in ipairs(languages) do
@@ -588,13 +608,41 @@ require("lazy").setup({
 			vim.api.nvim_create_autocmd("FileType", {
 				pattern = filetypes,
 				callback = function()
-					vim.treesitter.start()
-					vim.wo[0][0].foldexpr = "v:lua.vim.treesitter.foldexpr()"
-					vim.wo[0][0].foldmethod = "expr"
+					-- pcall: the parser may not be installed yet on a fresh setup
+					if pcall(vim.treesitter.start) then
+						vim.wo[0][0].foldexpr = "v:lua.vim.treesitter.foldexpr()"
+						vim.wo[0][0].foldmethod = "expr"
+					end
 					-- Indentation is Experimental
 					-- vim.bo.indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
 				end,
 			})
+
+			-- Textobjects: on the main branch keymaps are set by hand, not via setup opts
+			require("nvim-treesitter-textobjects").setup({
+				select = { lookahead = true },
+				move = { set_jumps = true },
+			})
+			local function select_obj(query)
+				return function()
+					require("nvim-treesitter-textobjects.select").select_textobject(query, "textobjects")
+				end
+			end
+			vim.keymap.set({ "x", "o" }, "af", select_obj("@function.outer"))
+			vim.keymap.set({ "x", "o" }, "if", select_obj("@function.inner"))
+			vim.keymap.set({ "x", "o" }, "ac", select_obj("@class.outer"))
+			vim.keymap.set({ "x", "o" }, "ic", select_obj("@class.inner"))
+			vim.keymap.set({ "x", "o" }, "aC", select_obj("@comment.outer"))
+			vim.keymap.set({ "x", "o" }, "iC", select_obj("@comment.inner"))
+			local function move_to(dir, query)
+				return function()
+					require("nvim-treesitter-textobjects.move")["goto_" .. dir](query, "textobjects")
+				end
+			end
+			vim.keymap.set({ "n", "x", "o" }, "]f", move_to("next_start", "@function.outer"))
+			vim.keymap.set({ "n", "x", "o" }, "[f", move_to("previous_start", "@function.outer"))
+			vim.keymap.set({ "n", "x", "o" }, "]c", move_to("next_start", "@class.outer"))
+			vim.keymap.set({ "n", "x", "o" }, "[c", move_to("previous_start", "@class.outer"))
 		end,
 	},
 })
@@ -659,11 +707,53 @@ vim.api.nvim_create_autocmd("FileType", {
 })
 
 -- [[ Light/dark theming ]]
--- Apply the colorscheme for the given mode, then re-assert the transparent background
--- (so the terminal's colors show through) plus a couple of per-mode highlight tweaks.
+-- Transparent background (so the terminal's colors show through) plus a couple of
+-- per-mode highlight tweaks, re-asserted after every colorscheme load — including
+-- a manual :colorscheme — so they can't be wiped by one that bypasses apply_theme.
+local function apply_overrides()
+	-- ctermbg alongside bg: the light theme runs with termguicolors = false, and
+	-- a gui-only `bg` is silently ignored in that mode.
+	for _, group in ipairs({ "Normal", "NormalFloat", "SignColumn", "LineNr", "EndOfBuffer" }) do
+		vim.api.nvim_set_hl(0, group, { bg = "none", ctermbg = "NONE" })
+	end
+	-- Telescope selection, tuned per mode
+	if vim.o.background == "dark" then
+		vim.api.nvim_set_hl(0, "TelescopeSelection", { bg = "#333333", fg = "#c1c1c1" })
+	else
+		-- Light is cterm-only, so hex would not render. reverse is what
+		-- monochromator itself uses for Visual/Search, and it stays legible
+		-- whatever the terminal's 16 slots hold.
+		vim.api.nvim_set_hl(0, "TelescopeSelection", { reverse = true })
+	end
+	-- Black metal marks read-only variables with an annoying white background; clear it
+	vim.api.nvim_set_hl(0, "@lsp.mod.readonly", {})
+	-- No italics, regardless of colorscheme. Both attribute sets, because gui and
+	-- cterm italics are tracked separately and light mode runs cterm-only.
+	for group, hl in pairs(vim.api.nvim_get_hl(0, {})) do
+		local had = hl.italic or (hl.cterm and hl.cterm.italic)
+		if had then
+			hl.italic = nil
+			if hl.cterm then
+				hl.cterm.italic = nil
+			end
+			vim.api.nvim_set_hl(0, group, hl)
+		end
+	end
+end
+
+vim.api.nvim_create_autocmd("ColorScheme", {
+	group = vim.api.nvim_create_augroup("theme-overrides", { clear = true }),
+	callback = apply_overrides,
+})
+
+-- Apply the colorscheme for the given mode
 local function apply_theme(dark)
 	vim.o.background = dark and "dark" or "light"
 	if dark then
+		-- monochromator turns termguicolors off when it loads, so toggling back
+		-- to black-metal has to turn it on again or the dark theme renders in
+		-- 16 colours.
+		vim.o.termguicolors = true
 		require("black-metal").setup({
 			variant = "dark",
 			theme = "marduk",
@@ -683,21 +773,12 @@ local function apply_theme(dark)
 		})
 		require("black-metal").load()
 	else
-		vim.cmd.colorscheme("alabaster")
+		-- Sets termguicolors = false itself; colours come from the terminal.
+		vim.cmd.colorscheme("monochromator-light-emerald")
 	end
-
-	-- Keep a transparent background in both modes (shows the terminal's colors through nvim)
-	for _, group in ipairs({ "Normal", "NormalFloat", "SignColumn", "LineNr", "EndOfBuffer" }) do
-		vim.api.nvim_set_hl(0, group, { bg = "none" })
-	end
-	-- Telescope selection, tuned per mode
-	if dark then
-		vim.api.nvim_set_hl(0, "TelescopeSelection", { bg = "#333333", fg = "#c1c1c1" })
-	else
-		vim.api.nvim_set_hl(0, "TelescopeSelection", { bg = "#e0e0e0", fg = "#000000" })
-	end
-	-- Black metal marks read-only variables with an annoying white background; clear it
-	vim.api.nvim_set_hl(0, "@lsp.mod.readonly", {})
+	-- black-metal's load() applies highlights without going through :colorscheme,
+	-- so the ColorScheme autocmd may not fire — re-assert directly (idempotent)
+	apply_overrides()
 end
 
 apply_theme(IS_DARK)
