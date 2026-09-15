@@ -145,10 +145,10 @@ require("lazy").setup({
 			{ "<C-\\>", "<cmd>TmuxNavigatePrevious<cr>", desc = "Go to the previous split/pane" },
 		},
 	},
-	-- Light: Monochromator Emerald. A cterm-only theme (termguicolors = false,
-	-- bg/fg = NONE), so it renders through the terminal's 16 ANSI slots and
-	-- matches alacritty/ghostty exactly. Dark: Black Metal, which is truecolor.
-	{ "ekratskih/monochromator-remix", lazy = false, priority = 1000 },
+	-- Light: Alabaster (tonsky's scheme). Truecolor, and it picks light vs dark
+	-- off &background, which apply_theme sets before loading it.
+	-- Dark: Black Metal. Both are truecolor, so termguicolors just stays on.
+	{ "p00f/alabaster.nvim", lazy = false, priority = 1000 },
 	{ "metalelf0/black-metal-theme-neovim", lazy = false, priority = 1000 },
 	{
 		"nvim-tree/nvim-tree.lua",
@@ -647,12 +647,21 @@ require("lazy").setup({
 	},
 })
 
--- Fix todo-comments highlights for monochromator (cterm-only colorscheme)
-local cterm_colors = { FIX = 1, TODO = 4, HACK = 3, WARN = 3, PERF = 5, NOTE = 2, TEST = 5 }
-for kw, color in pairs(cterm_colors) do
-	vim.api.nvim_set_hl(0, "TodoBg" .. kw, { ctermbg = color, ctermfg = 15, bold = true })
-	vim.api.nvim_set_hl(0, "TodoFg" .. kw, { ctermfg = color })
-	vim.api.nvim_set_hl(0, "TodoSign" .. kw, { ctermfg = color })
+-- todo-comments keywords. Real hex now that both colorschemes are truecolor;
+-- these were cterm indices while the light theme was cterm-only.
+local todo_colors = {
+	FIX = "#aa3731",
+	TODO = "#325cc0",
+	HACK = "#cb9000",
+	WARN = "#cb9000",
+	PERF = "#7a3e9d",
+	NOTE = "#448c27",
+	TEST = "#7a3e9d",
+}
+for kw, color in pairs(todo_colors) do
+	vim.api.nvim_set_hl(0, "TodoBg" .. kw, { bg = color, fg = "#f7f7f7", bold = true })
+	vim.api.nvim_set_hl(0, "TodoFg" .. kw, { fg = color })
+	vim.api.nvim_set_hl(0, "TodoSign" .. kw, { fg = color })
 end
 
 -- Smart indentation rules by filetype
@@ -711,27 +720,29 @@ vim.api.nvim_create_autocmd("FileType", {
 -- per-mode highlight tweaks, re-asserted after every colorscheme load — including
 -- a manual :colorscheme — so they can't be wiped by one that bypasses apply_theme.
 local function apply_overrides()
-	-- ctermbg alongside bg: the light theme runs with termguicolors = false, and
-	-- a gui-only `bg` is silently ignored in that mode.
 	for _, group in ipairs({ "Normal", "NormalFloat", "SignColumn", "LineNr", "EndOfBuffer" }) do
-		vim.api.nvim_set_hl(0, group, { bg = "none", ctermbg = "NONE" })
+		vim.api.nvim_set_hl(0, group, { bg = "none" })
 	end
-	-- Telescope selection, tuned per mode
+	-- Telescope selection, tuned per mode. Both branches take real hex now;
+	-- light used `reverse` only because the old light theme was cterm-only.
 	if vim.o.background == "dark" then
 		vim.api.nvim_set_hl(0, "TelescopeSelection", { bg = "#333333", fg = "#c1c1c1" })
 	else
-		-- Light is cterm-only, so hex would not render. reverse is what
-		-- monochromator itself uses for Visual/Search, and it stays legible
-		-- whatever the terminal's 16 slots hold.
-		vim.api.nvim_set_hl(0, "TelescopeSelection", { reverse = true })
+		vim.api.nvim_set_hl(0, "TelescopeSelection", { bg = "#bfdbfe", fg = "#000000" })
 	end
 	-- Black metal marks read-only variables with an annoying white background; clear it
 	vim.api.nvim_set_hl(0, "@lsp.mod.readonly", {})
-	-- No italics, regardless of colorscheme. Both attribute sets, because gui and
-	-- cterm italics are tracked separately and light mode runs cterm-only.
+	-- No italics, regardless of colorscheme. Alabaster uses none by design; this
+	-- is here for black-metal and for any plugin that sets its own.
+	--
+	-- Both attribute sets, still. Not because either colorscheme is cterm-only
+	-- any more -- both are truecolor now -- but because nvim's OWN defaults ship
+	-- `Italic` and `@markup.italic` with cterm italic set and gui italic unset.
+	-- With termguicolors on those never render, so this is belt-and-braces for
+	-- the case where nvim runs somewhere truecolor is unavailable (TERM=linux,
+	-- a dumb ssh target) and falls back to cterm attributes.
 	for group, hl in pairs(vim.api.nvim_get_hl(0, {})) do
-		local had = hl.italic or (hl.cterm and hl.cterm.italic)
-		if had then
+		if hl.italic or (hl.cterm and hl.cterm.italic) then
 			hl.italic = nil
 			if hl.cterm then
 				hl.cterm.italic = nil
@@ -750,10 +761,6 @@ vim.api.nvim_create_autocmd("ColorScheme", {
 local function apply_theme(dark)
 	vim.o.background = dark and "dark" or "light"
 	if dark then
-		-- monochromator turns termguicolors off when it loads, so toggling back
-		-- to black-metal has to turn it on again or the dark theme renders in
-		-- 16 colours.
-		vim.o.termguicolors = true
 		require("black-metal").setup({
 			variant = "dark",
 			theme = "marduk",
@@ -773,8 +780,8 @@ local function apply_theme(dark)
 		})
 		require("black-metal").load()
 	else
-		-- Sets termguicolors = false itself; colours come from the terminal.
-		vim.cmd.colorscheme("monochromator-light-emerald")
+		-- alabaster.nvim reads &background, set just above, to pick light vs dark.
+		vim.cmd.colorscheme("alabaster")
 	end
 	-- black-metal's load() applies highlights without going through :colorscheme,
 	-- so the ColorScheme autocmd may not fire — re-assert directly (idempotent)
