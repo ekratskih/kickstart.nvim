@@ -9,8 +9,7 @@ vim.g.have_nerd_font = true
 -- NOTE: You can change these options as you wish!
 --  For more options, you can see `:help option-list`
 
--- Make line numbers default
-vim.o.relativenumber = false
+vim.opt.fillchars:append { eob = " " }
 vim.o.ruler = false
 vim.o.syntax = "enabled"
 vim.o.mouse = ""
@@ -43,6 +42,16 @@ vim.o.hlsearch = false
 -- a session first, the same way the Doom config probes for an auto-dark detection
 -- method before trusting it.
 local function desktop_preference()
+	-- macOS has no gsettings. `AppleInterfaceStyle' exists only in Dark mode; in
+	-- Light mode the key is absent and `defaults' exits non-zero. A missing key is a
+	-- real answer here (macOS always has a mode), unlike gsettings' `default' above.
+	if vim.fn.has("mac") == 1 then
+		local ok, out = pcall(vim.fn.system, { "defaults", "read", "-g", "AppleInterfaceStyle" })
+		if ok and vim.v.shell_error == 0 and type(out) == "string" and out:find("Dark") then
+			return "dark"
+		end
+		return "light"
+	end
 	local function has_env(name)
 		local v = vim.env[name]
 		return v ~= nil and v ~= ""
@@ -68,8 +77,9 @@ local function desktop_preference()
 	return nil
 end
 local function theme_is_dark()
-	-- Unreadable preference falls back to dark, matching the Doom config.
-	return desktop_preference() ~= "light"
+	-- Unreadable preference falls back to light, matching the Doom config and the
+	-- rest of the repo: only an explicit `prefer-dark' turns the dark theme on.
+	return desktop_preference() == "dark"
 end
 local IS_DARK = theme_is_dark()
 vim.o.laststatus = 0
@@ -251,6 +261,157 @@ require("lazy").setup({
 			vim.keymap.set("n", "<leader>sp", function()
 				use_minimal(builtin.live_grep, { default_text = vim.fn.expand("<cword>") })()
 			end)
+			-- Symbols in the current buffer, grouped by kind and sorted by name.
+			-- Telescope's lsp_document_symbols keeps file order, so fetch and sort by hand.
+			local kind_order = {
+				Module = 1, Namespace = 1, -- no Package: lua_ls reports every if/for block as one
+				Class = 2, Interface = 2, Struct = 2, Enum = 2,
+				Constructor = 3, Method = 3, Function = 3,
+				-- Variables, constants and struct fields are left out: this picker is for jumping
+				-- to definitions, and they only bury the functions.
+			}
+			local function sorted_document_symbols(opts)
+				opts = opts or {}
+				local bufnr = vim.api.nvim_get_current_buf()
+				local client = vim.lsp.get_clients({ bufnr = bufnr, method = "textDocument/documentSymbol" })[1]
+				local params = { textDocument = vim.lsp.util.make_text_document_params(bufnr) }
+				client:request("textDocument/documentSymbol", params, function(err, result)
+					if err or not result then
+						vim.notify("No document symbols", vim.log.levels.INFO)
+						return
+					end
+					-- Prune the hierarchy: keep descending through modules, classes and blocks,
+					-- but not into function bodies, so locals and parameters are skipped.
+					-- clangd also lists a C prototype and its definition as two symbols with the
+					-- same name: keep one per name and kind, the one spanning the most lines (the body).
+					local function span(sym)
+						local r = sym.range or (sym.location and sym.location.range)
+						return r and (r["end"].line - r.start.line) or 0
+					end
+					local function prune(symbols)
+						local kept, index = {}, {}
+						for _, sym in ipairs(symbols) do
+							local kind = vim.lsp.protocol.SymbolKind[sym.kind]
+							if kind == "Function" or kind == "Method" or kind == "Constructor" then
+								sym.children = nil
+							elseif sym.children then
+								sym.children = prune(sym.children)
+							end
+							local key = sym.kind .. "\0" .. sym.name
+							local i = index[key]
+							if not i then
+								table.insert(kept, sym)
+								index[key] = #kept
+							elseif span(sym) > span(kept[i]) then
+								kept[i] = sym
+							end
+						end
+						return kept
+					end
+					local all = vim.lsp.util.symbols_to_items(prune(result), bufnr, client.offset_encoding)
+					local items = vim.tbl_filter(function(item)
+						return kind_order[item.kind] ~= nil
+					end, all)
+					-- Some servers (marksman for markdown headings) report only kinds filtered
+					-- out above: show everything rather than an empty picker.
+					if #items == 0 then
+						items = all
+					end
+					table.sort(items, function(a, b)
+						local ka, kb = kind_order[a.kind] or 9, kind_order[b.kind] or 9
+						if ka ~= kb then
+							return ka < kb
+						end
+						-- text is "[Kind] name"; compare the name part
+						local na = a.text:match("%] (.*)$") or a.text
+						local nb = b.text:match("%] (.*)$") or b.text
+						return na:lower() < nb:lower()
+					end)
+					local pickers = require("telescope.pickers")
+					local finders = require("telescope.finders")
+					local make_entry = require("telescope.make_entry")
+					local conf = require("telescope.config").values
+					opts = require("telescope.themes").get_dropdown(opts)
+					pickers
+						.new(opts, {
+							prompt_title = "Document Symbols",
+							finder = finders.new_table({
+								results = items,
+								entry_maker = make_entry.gen_from_lsp_symbols(opts),
+							}),
+							previewer = opts.previewer ~= false and conf.qflist_previewer(opts) or nil,
+							sorter = conf.prefilter_sorter({
+								tag = "symbol_type",
+								sorter = conf.generic_sorter(opts),
+							}),
+						})
+						:find()
+				end, bufnr)
+			end
+			-- Without LSP, Telescope's treesitter picker needs both a parser and a `locals'
+			-- query for the language; it errors otherwise (plain text, markdown, no filetype).
+			local function has_ts_locals()
+				local ok, parser = pcall(vim.treesitter.get_parser, 0)
+				if not ok or not parser then
+					return false
+				end
+				local qok, query = pcall(vim.treesitter.query.get, parser:lang(), "locals")
+				return qok and query ~= nil
+			end
+			-- Last resort: jump between heading-like lines, or fuzzy-find the buffer.
+			local outline_patterns = {
+				markdown = "^#+%s", -- # Heading
+				org = "^%*+%s", -- * Heading
+				rst = "^[=%-~^\"'`#*+]+%s*$", -- underline rows; the title is the line above
+			}
+			local function outline_picker()
+				local pattern = outline_patterns[vim.bo.filetype]
+				if not pattern then
+					return use_minimal(builtin.current_buffer_fuzzy_find)()
+				end
+				local bufnr = vim.api.nvim_get_current_buf()
+				local fname = vim.api.nvim_buf_get_name(bufnr)
+				local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+				local items = {}
+				for i, line in ipairs(lines) do
+					if line:match(pattern) then
+						local lnum, text = i, line
+						if vim.bo.filetype == "rst" then
+							lnum, text = i - 1, lines[i - 1] or ""
+						end
+						if text:match("%S") then
+							table.insert(items, { bufnr = bufnr, filename = fname, lnum = lnum, col = 1, text = text })
+						end
+					end
+				end
+				if #items == 0 then
+					return use_minimal(builtin.current_buffer_fuzzy_find)()
+				end
+				local conf = require("telescope.config").values
+				local opts = require("telescope.themes").get_dropdown({ previewer = false })
+				require("telescope.pickers")
+					.new(opts, {
+						prompt_title = "Outline",
+						finder = require("telescope.finders").new_table({
+							results = items,
+							entry_maker = require("telescope.make_entry").gen_from_quickfix(opts),
+						}),
+						sorter = conf.generic_sorter(opts),
+					})
+					:find()
+			end
+			local function document_symbols()
+				local has_lsp = #vim.lsp.get_clients({ bufnr = 0, method = "textDocument/documentSymbol" }) > 0
+				if has_lsp then
+					use_minimal(sorted_document_symbols, { symbol_width = 40, path_display = "hidden" })()
+				elseif has_ts_locals() then
+					use_minimal(builtin.treesitter, { symbols = { "function", "method" } })()
+				else
+					outline_picker()
+				end
+			end
+			vim.keymap.set("n", "<leader>ss", document_symbols)
+			vim.keymap.set("n", "gO", document_symbols)
 		end,
 	},
 	{
@@ -321,25 +482,6 @@ require("lazy").setup({
 
 					-- Go to declaration
 					map("grD", vim.lsp.buf.declaration)
-
-					-- Open document symbols
-					map(
-						"gO",
-						use_minimal(require("telescope.builtin").treesitter, {
-							symbols = {
-								"function",
-								"method",
-								"class",
-								"struct",
-								"interface",
-								"type",
-								"module",
-								"namespace",
-								"constant",
-								"variable",
-							},
-						})
-					)
 
 					-- Open workspace symbols
 					map("gW", require("telescope.builtin").lsp_dynamic_workspace_symbols)
@@ -519,24 +661,22 @@ require("lazy").setup({
 
 			sources = {
 				default = function()
-					return { "lsp", "path", "lazydev" }
+					return { "lsp", "path", "snippets", "lazydev" }
 				end,
 				providers = {
 					lazydev = { module = "lazydev.integrations.blink", score_offset = 100 },
+					-- Hide LSP-provided snippets; keep our own from ~/.config/nvim/snippets
+					lsp = {
+						transform_items = function(_, items)
+							return vim.tbl_filter(function(item)
+								return item.kind ~= require("blink.cmp.types").CompletionItemKind.Snippet
+							end, items)
+						end,
+					},
 				},
-				transform_items = function(_, items)
-					return vim.tbl_filter(function(item)
-						return item.kind ~= require("blink.cmp.types").CompletionItemKind.Snippet
-					end, items)
-				end,
 			},
 
-			snippets = {
-				expand = function(snippet)
-					vim.snippet.expand(snippet)
-					vim.snippet.stop()
-				end,
-			},
+			snippets = { preset = "default" },
 
 			-- Blink.cmp includes an optional, recommended rust fuzzy matcher,
 			-- which automatically downloads a prebuilt binary when enabled.
@@ -676,6 +816,7 @@ vim.api.nvim_create_autocmd("FileType", {
 		"html",
 		"json",
 		"yaml",
+		"lua",
 	},
 	callback = function()
 		vim.bo.expandtab = true -- use spaces instead of tabs
@@ -723,12 +864,14 @@ local function apply_overrides()
 	for _, group in ipairs({ "Normal", "NormalFloat", "SignColumn", "LineNr", "EndOfBuffer" }) do
 		vim.api.nvim_set_hl(0, group, { bg = "none" })
 	end
-	-- Telescope selection, tuned per mode. Both branches take real hex now;
-	-- light used `reverse` only because the old light theme was cterm-only.
+	-- Telescope selection: no background and no fg, so devicon colours and
+	-- match highlights survive on the selected row. Bold text plus a coloured
+	-- caret mark it instead. Applies to every picker.
+	vim.api.nvim_set_hl(0, "TelescopeSelection", { bold = true })
 	if vim.o.background == "dark" then
-		vim.api.nvim_set_hl(0, "TelescopeSelection", { bg = "#333333", fg = "#c1c1c1" })
+		vim.api.nvim_set_hl(0, "TelescopeSelectionCaret", { fg = "#c1c1c1", bold = true })
 	else
-		vim.api.nvim_set_hl(0, "TelescopeSelection", { bg = "#bfdbfe", fg = "#000000" })
+		vim.api.nvim_set_hl(0, "TelescopeSelectionCaret", { fg = "#1d4ed8", bold = true })
 	end
 	-- Black metal marks read-only variables with an annoying white background; clear it
 	vim.api.nvim_set_hl(0, "@lsp.mod.readonly", {})
