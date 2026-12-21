@@ -1,0 +1,15 @@
+{
+  "main": {
+    "prefix": "main",
+    "body": [
+      "#include <stdio.h>",
+      "#include <stdlib.h>",
+      "",
+      "int main(int argc, char *argv[]) {",
+      "\t$0",
+      "\treturn 0;",
+      "}"
+    ],
+    "description": "C file skeleton with main"
+  }
+}
